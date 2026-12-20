@@ -48,6 +48,48 @@ function dshPurgeCompatDownload(url, redirects = 0) {
 
 `;
 
+const RELEASE_HELPER = `/** [dsh-purge-compat] 从 github.com/releases/latest 的 302 重定向取最新稳定 tag，不占用 GitHub API 配额。 */
+function dshPurgeCompatLatestFromWeb(repo) {
+  return new Promise((resolveP) => {
+    let settled = false
+    const finish = (value) => { if (!settled) { settled = true; resolveP(value) } }
+    try {
+      const req = httpsRequest('https://github.com/' + repo + '/releases/latest', {
+        method: 'GET',
+        headers: { 'user-agent': 'dsh-purge-compat-updater' },
+      }, (res) => {
+        res.resume()
+        const status = res.statusCode || 0
+        const loc = String(res.headers.location || '')
+        const marker = '/releases/tag/'
+        const at = loc.indexOf(marker)
+        let tag = ''
+        if (at >= 0) {
+          try { tag = decodeURIComponent(loc.slice(at + marker.length).split(/[?#]/)[0]) } catch {}
+        }
+        if (status >= 300 && status < 400 && tag) {
+          if (!/^v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag)
+            || /[-._](?:alpha|beta|rc|pre|preview|dev|snapshot|test)(?:[-._\\d]|$)/i.test(tag)) {
+            finish({ ok: false, error: 'latest release tag is not a stable version: ' + tag })
+            return
+          }
+          finish({ ok: true, latest: tag.replace(/^v/, ''), registry: 'github-web' })
+          return
+        }
+        finish({ ok: false, error: 'HTTP ' + status })
+      })
+      const timer = setTimeout(() => { try { req.destroy(new Error('timeout')) } catch {} }, 15000)
+      req.on('close', () => clearTimeout(timer))
+      req.on('error', (e) => finish({ ok: false, error: String(e && e.message || e) }))
+      req.end()
+    } catch (e) {
+      finish({ ok: false, error: String(e && e.message || e) })
+    }
+  })
+}
+
+`;
+
 const SPEC_OLD = `  const pm = packageManagerOf(dir)
   const spec = targetVersion ? name + '@' + targetVersion : name
   const args = pm === 'pnpm' ? ['add', spec] : ['install', spec, '--save']`;
@@ -130,6 +172,75 @@ const CLIENT_NEW = `          const manual = !!(r.restart && r.restart.manual)
             }, 1000)
           }`;
 
+// 浏览器实际加载的是构建产物根目录 client.js（id: dsh-purge-community，字符串是转义后的
+// unicode），lib/redteam/client.js 只是构建源片段。两个文件都做同一处手动重启适配。
+const ROOT_CLIENT_OLD = `          setMsg({
+            ok: "\\u5DF2\\u5B89\\u88C5 " + (r.installed || "") + "\\uFF0C\\u6B63\\u5728\\u91CD\\u542F\\u5F53\\u524D\\u5BBF\\u4E3B\\u2026"
+          });
+          setCountdown(6);
+          clearCountdown();
+          countdownRef.current = setInterval(() => {
+            setCountdown((n) => {
+              if (n <= 1) {
+                clearCountdown();
+                window.location.reload();
+                return 0;
+              }
+              return n - 1;
+            });
+          }, 1e3);`;
+
+const ROOT_CLIENT_NEW = `          const manual = !!(r.restart && r.restart.manual);
+          setMsg({
+            ok: manual
+              ? "已安装 " + (r.installed || "") + "。请到 dsh-go 插件页点「重启引擎」后再使用新版本。"
+              : "已安装 " + (r.installed || "") + "，正在重启当前宿主…"
+          });
+          if (!manual) {
+            setCountdown(6);
+            clearCountdown();
+            countdownRef.current = setInterval(() => {
+              setCountdown((n) => {
+                if (n <= 1) {
+                  clearCountdown();
+                  window.location.reload();
+                  return 0;
+                }
+                return n - 1;
+              });
+            }, 1e3);
+          }`;
+
+// dsh-purge 1.8.13 的 `npm view dsh-purge-community version` 会拿到 npm 上的占位包
+// `0.0.0-stage`，导致面板把本机版本误判成"比 registry 还新"，永远不会走 GitHub 兜底。
+// 以 GitHub Tag 为权威版本源，并在 npm 兜底路径过滤占位/非法版本。
+const CHECK_OLD = `async function checkLatest(ctx, dir, name) {
+  const pkg = pluginIdentity(ctx)
+  const pm = packageManagerOf(dir)`;
+
+const CHECK_NEW = `async function checkLatest(ctx, dir, name) {
+  const pkg = pluginIdentity(ctx)
+  // [dsh-purge-compat] prefer-github-release
+  const ghPreferred = await checkLatestFromGithub(pkg.homepage)
+  if (ghPreferred.ok) return ghPreferred
+  const pm = packageManagerOf(dir)`;
+
+// 1.8.16 更新后 GitHub API 容易被共享出口 IP 限流（403），而 npm 上的同名占位包
+// 0.0.0-stage 又不可信。再用 github.com/releases/latest 的 302 Location 做一次免配额检查。
+const CHECK_NEW_V2 = `async function checkLatest(ctx, dir, name) {
+  const pkg = pluginIdentity(ctx)
+  // [dsh-purge-compat] prefer-github-web-release
+  const ghWeb = await dshPurgeCompatLatestFromWeb(githubRepoOf(pkg.homepage))
+  if (ghWeb.ok) return ghWeb
+  const ghPreferred = await checkLatestFromGithub(pkg.homepage)
+  if (ghPreferred.ok) return ghPreferred
+  const pm = packageManagerOf(dir)`;
+
+const NPM_LATEST_OLD = `    if (latest) return { ok: true, latest, registry: pm }`;
+
+const NPM_LATEST_NEW = `    // [dsh-purge-compat] npm-latest-guard
+    if (latest && /^v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$/.test(latest) && !/^v?0\\.0\\.0(?:$|[-.])/.test(latest)) return { ok: true, latest, registry: pm }`;
+
 function atomicWrite(file, text) {
   const tmp = file + ".tmp-" + process.pid;
   writeFileSync(tmp, text, "utf8");
@@ -137,44 +248,54 @@ function atomicWrite(file, text) {
 }
 
 function patchUi(text, warn) {
-  if (text.includes("// [dsh-purge-compat] dsh-go-managed-restart")) return text;
   let next = text;
-  const helperAt = next.indexOf("/** 应用更新：装新版本");
-  if (helperAt < 0) {
-    warn("未找到 applyUpdate 注释锚点");
-    return text;
-  }
   if (!next.includes("function dshPurgeCompatDownload(")) {
-    next = next.slice(0, helperAt) + HELPER + next.slice(helperAt);
+    const helperAt = next.indexOf("/** 应用更新：装新版本");
+    if (helperAt < 0) warn("未找到 applyUpdate 注释锚点，跳过下载助手注入");
+    else next = next.slice(0, helperAt) + HELPER + next.slice(helperAt);
   }
-  if (!next.includes(SPEC_OLD)) {
-    warn("未找到 updateApply 安装参数锚点，跳过");
-    return text;
+  if (!next.includes("function dshPurgeCompatLatestFromWeb(")) {
+    const helperAt = next.indexOf("/** 应用更新：装新版本");
+    if (helperAt < 0) warn("未找到 applyUpdate 注释锚点，跳过最新版本助手注入");
+    else next = next.slice(0, helperAt) + RELEASE_HELPER + next.slice(helperAt);
   }
-  next = next.replace(SPEC_OLD, SPEC_NEW);
-  if (!next.includes(RESTART_OLD)) {
-    warn("未找到 updateApply 重启锚点，跳过");
-    return text;
+  if (!next.includes("[dsh-purge-compat] github-release-updater")) {
+    if (next.includes(SPEC_OLD)) next = next.replace(SPEC_OLD, SPEC_NEW);
+    else warn("未找到 updateApply 安装参数锚点，跳过");
   }
-  next = next.replace(RESTART_OLD, RESTART_NEW);
-  if (next.includes(NOTE_OLD)) next = next.replace(NOTE_OLD, NOTE_NEW);
-  else warn("未找到 updateApply 返回提示锚点");
+  if (!next.includes("[dsh-purge-compat] dsh-go-managed-restart")) {
+    if (next.includes(RESTART_OLD)) next = next.replace(RESTART_OLD, RESTART_NEW);
+    else warn("未找到 updateApply 重启锚点，跳过");
+  }
+  if (!next.includes("dsh-go 由 App 托管引擎")) {
+    if (next.includes(NOTE_OLD)) next = next.replace(NOTE_OLD, NOTE_NEW);
+    else warn("未找到 updateApply 返回提示锚点，跳过");
+  }
+  if (!next.includes("[dsh-purge-compat] prefer-github-web-release")) {
+    if (next.includes(CHECK_NEW)) next = next.replace(CHECK_NEW, CHECK_NEW_V2);
+    else if (next.includes(CHECK_OLD)) next = next.replace(CHECK_OLD, CHECK_NEW_V2);
+    else warn("未找到 checkLatest 版本检查锚点，跳过 GitHub 优先补丁");
+  }
+  if (!next.includes("[dsh-purge-compat] npm-latest-guard")) {
+    if (next.includes(NPM_LATEST_OLD)) next = next.replace(NPM_LATEST_OLD, NPM_LATEST_NEW);
+    else warn("未找到 npm 占位版本过滤锚点，跳过");
+  }
   return next;
 }
 
-function patchClient(text, warn) {
+function patchClient(text, warn, label = "client") {
   if (text.includes("r.restart && r.restart.manual")) return text;
-  if (!text.includes(CLIENT_OLD)) {
-    warn("未找到客户端更新提示锚点，跳过");
-    return text;
-  }
-  return text.replace(CLIENT_OLD, CLIENT_NEW);
+  if (text.includes(CLIENT_OLD)) return text.replace(CLIENT_OLD, CLIENT_NEW);
+  if (text.includes(ROOT_CLIENT_OLD)) return text.replace(ROOT_CLIENT_OLD, ROOT_CLIENT_NEW);
+  warn("未找到客户端更新提示锚点，跳过（" + label + "）");
+  return text;
 }
 
 /** 对已安装的 dsh-purge 源文件做幂等补丁；不匹配则保持原样。 */
 export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-purge-compat] " + msg)) {
   const uiFile = join(purgeDir, "lib", "redteam", "ui.js");
   const clientFile = join(purgeDir, "lib", "redteam", "client.js");
+  const rootClientFile = join(purgeDir, "client.js");
   if (!existsSync(uiFile) || !existsSync(clientFile)) {
     warn("未找到 dsh-purge 的 ui.js/client.js：" + purgeDir);
     return false;
@@ -182,10 +303,14 @@ export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-p
   const uiOld = readFileSync(uiFile, "utf8");
   const uiNew = patchUi(uiOld, warn);
   const clientOld = readFileSync(clientFile, "utf8");
-  const clientNew = patchClient(clientOld, warn);
+  const clientNew = patchClient(clientOld, warn, "lib/redteam/client.js");
+  const rootClientOld = existsSync(rootClientFile) ? readFileSync(rootClientFile, "utf8") : null;
+  const rootClientNew = rootClientOld === null ? null : patchClient(rootClientOld, warn, "client.js");
   if (uiNew !== uiOld) atomicWrite(uiFile, uiNew);
   if (clientNew !== clientOld) atomicWrite(clientFile, clientNew);
-  return uiNew !== uiOld || clientNew !== clientOld;
+  if (rootClientOld === null) warn("未找到 dsh-purge 的根目录 client.js：" + purgeDir);
+  else if (rootClientNew !== rootClientOld) atomicWrite(rootClientFile, rootClientNew);
+  return uiNew !== uiOld || clientNew !== clientOld || rootClientNew !== rootClientOld;
 }
 
 /** 按 profile 路径或 $DSH_HOME/profiles 查找已安装的 dsh-purge-community。 */
@@ -201,6 +326,7 @@ export function findPurgePackageDirs(ctx) {
     if (raw) addProfile(raw.startsWith("file:") ? fileURLToPath(raw) : raw);
   } catch {}
   const home = process.env.DSH_HOME || join(homedir(), ".dsh");
+  addProfile(process.env.DSH_PROFILE_DIR);
   addProfile(join(home, "profiles", "web"));
   try {
     for (const entry of readdirSync(join(home, "profiles"), { withFileTypes: true })) {
