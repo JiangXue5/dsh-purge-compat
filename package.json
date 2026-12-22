@@ -1,6 +1,6 @@
 {
   "name": "dsh-purge-compat",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "description": "Keeps dsh-purge's local compatibility fixes active across updates, including GitHub-tarball self-update, dsh-go manual-restart handling, and the full-access default permission.",

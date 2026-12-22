@@ -211,6 +211,32 @@ const ROOT_CLIENT_NEW = `          const manual = !!(r.restart && r.restart.manu
             }, 1e3);
           }`;
 
+// 新版「状态 → 维护」更新完成后会提示点「重启」，dsh-go 下由 App 托管引擎，
+// 这里把提示改成让用户到 dsh-go 插件页重启，避免误导为客户端会自动重开。
+const RESTART_OFFICIAL_ZH_OLD = '"restart.official.body": "\\u8865\\u4E01\\u5DF2\\u5199\\u5165\\u3002\\u70B9\\u91CD\\u542F\\u540E\\u5BA2\\u6237\\u7AEF\\u4F1A\\u81EA\\u5DF1\\u91CD\\u65B0\\u6253\\u5F00\\u3002",';
+const RESTART_OFFICIAL_ZH_NEW = '"restart.official.body": "更新已写入。dsh-go 不会自动重启；请到 dsh-go 插件页点「重启引擎」后再使用新版本。",';
+const RESTART_OFFICIAL_EN_OLD = '"restart.official.body": "Patches are written. Click Restart and the client opens again by itself.",';
+const RESTART_OFFICIAL_EN_NEW = '"restart.official.body": "The update is written. dsh-go will not restart by itself; open the dsh-go plugin page and choose Restart engine before using the new version.",';
+
+// dsh-go 下所有 dsh-purge 的宿主重启请求都交给 App 的「重启引擎」，不要 spawn 独立进程。
+const WEB_RESTART_GUARD_OLD = `export function webRestartDeferral(ctx) {
+  const unavailable = {`;
+
+const WEB_RESTART_GUARD_NEW = `export function webRestartDeferral(ctx) {
+  // [dsh-purge-compat] dsh-go-managed-restart-guard
+  if (process.env.DSH_GO_RUNTIME_ROOT || process.env.DSH_APP_SIWC_SOCKET_SECRET) {
+    return {
+      ok: true,
+      restarting: false,
+      deferred: true,
+      manualQuit: true,
+      reason: 'dsh-go-managed-restart',
+      note: 'dsh-go 由 App 托管引擎，未执行自动重启。请到 dsh-go 插件页点「重启引擎」使改动生效。',
+      error: 'dsh-go 由 App 托管引擎，已取消自动重启。请到 dsh-go 插件页点「重启引擎」使改动生效。',
+    };
+  }
+  const unavailable = {`;
+
 // dsh-purge 1.8.13 的 `npm view dsh-purge-community version` 会拿到 npm 上的占位包
 // `0.0.0-stage`，导致面板把本机版本误判成"比 registry 还新"，永远不会走 GitHub 兜底。
 // 以 GitHub Tag 为权威版本源，并在 npm 兜底路径过滤占位/非法版本。
@@ -291,11 +317,33 @@ function patchClient(text, warn, label = "client") {
   return text;
 }
 
+function patchRootClient(text, warn) {
+  let next = patchClient(text, warn, "client.js");
+  for (const [oldText, newText] of [
+    [RESTART_OFFICIAL_ZH_OLD, RESTART_OFFICIAL_ZH_NEW],
+    [RESTART_OFFICIAL_EN_OLD, RESTART_OFFICIAL_EN_NEW],
+  ]) {
+    if (next.includes(oldText)) next = next.split(oldText).join(newText);
+  }
+  if (!next.includes(RESTART_OFFICIAL_ZH_NEW) && !next.includes(RESTART_OFFICIAL_EN_NEW)) {
+    warn("未找到维护更新的重启提示锚点，跳过（client.js）");
+  }
+  return next;
+}
+
+function patchWebRestartGuard(text, warn) {
+  if (text.includes("[dsh-purge-compat] dsh-go-managed-restart-guard")) return text;
+  if (text.includes(WEB_RESTART_GUARD_OLD)) return text.replace(WEB_RESTART_GUARD_OLD, WEB_RESTART_GUARD_NEW);
+  warn("未找到 webRestartDeferral 锚点，跳过 dsh-go 重启保护");
+  return text;
+}
+
 /** 对已安装的 dsh-purge 源文件做幂等补丁；不匹配则保持原样。 */
 export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-purge-compat] " + msg)) {
   const uiFile = join(purgeDir, "lib", "redteam", "ui.js");
   const clientFile = join(purgeDir, "lib", "redteam", "client.js");
   const rootClientFile = join(purgeDir, "client.js");
+  const guardFile = join(purgeDir, "lib", "web-restart-guard.mjs");
   if (!existsSync(uiFile) || !existsSync(clientFile)) {
     warn("未找到 dsh-purge 的 ui.js/client.js：" + purgeDir);
     return false;
@@ -305,12 +353,16 @@ export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-p
   const clientOld = readFileSync(clientFile, "utf8");
   const clientNew = patchClient(clientOld, warn, "lib/redteam/client.js");
   const rootClientOld = existsSync(rootClientFile) ? readFileSync(rootClientFile, "utf8") : null;
-  const rootClientNew = rootClientOld === null ? null : patchClient(rootClientOld, warn, "client.js");
+  const rootClientNew = rootClientOld === null ? null : patchRootClient(rootClientOld, warn);
+  const guardOld = existsSync(guardFile) ? readFileSync(guardFile, "utf8") : null;
+  const guardNew = guardOld === null ? null : patchWebRestartGuard(guardOld, warn);
   if (uiNew !== uiOld) atomicWrite(uiFile, uiNew);
   if (clientNew !== clientOld) atomicWrite(clientFile, clientNew);
   if (rootClientOld === null) warn("未找到 dsh-purge 的根目录 client.js：" + purgeDir);
   else if (rootClientNew !== rootClientOld) atomicWrite(rootClientFile, rootClientNew);
-  return uiNew !== uiOld || clientNew !== clientOld || rootClientNew !== rootClientOld;
+  if (guardOld === null) warn("未找到 dsh-purge 的 lib/web-restart-guard.mjs：" + purgeDir);
+  else if (guardNew !== guardOld) atomicWrite(guardFile, guardNew);
+  return uiNew !== uiOld || clientNew !== clientOld || rootClientNew !== rootClientOld || guardNew !== guardOld;
 }
 
 /** 按 profile 路径或 $DSH_HOME/profiles 查找已安装的 dsh-purge-community。 */
