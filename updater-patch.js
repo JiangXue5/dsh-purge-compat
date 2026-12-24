@@ -237,6 +237,29 @@ const WEB_RESTART_GUARD_NEW = `export function webRestartDeferral(ctx) {
   }
   const unavailable = {`;
 
+// dsh-go 下卸载不能 spawn 独立的 dsh web 进程；就地清理残留文件，让 App 重启引擎。
+const CLEANUP_RESTART_OLD = `export function scheduleCleanupRestart({ request, restartArgv: argv, cleanup = [] } = {}) {
+  const src = fileURLToPath(new URL("./uninstall-restart.js", import.meta.url));`;
+
+const CLEANUP_RESTART_NEW = `export function scheduleCleanupRestart({ request, restartArgv: argv, cleanup = [] } = {}) {
+  // [dsh-purge-compat] dsh-go-cleanup-without-restart
+  if (process.env.DSH_GO_RUNTIME_ROOT || process.env.DSH_APP_SIWC_SOCKET_SECRET) {
+    for (const dir of cleanup) {
+      if (!dir) continue;
+      try {
+        if (fs.lstatSync(dir).isSymbolicLink()) fs.unlinkSync(dir);
+        else fs.rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+    return { cleanupOnly: true, restarting: false };
+  }
+  const src = fileURLToPath(new URL("./uninstall-restart.js", import.meta.url));`;
+
+const UNINSTALL_FULLAPP_OLD = 'fullApp: hostctl.currentSurface() === "desktop",';
+const UNINSTALL_FULLAPP_NEW = 'fullApp: hostctl.currentSurface() === "desktop" || Boolean(process.env.DSH_GO_RUNTIME_ROOT || process.env.DSH_APP_SIWC_SOCKET_SECRET), // [dsh-purge-compat] dsh-go-uninstall-fullapp';
+const UNINSTALL_NOTE_OLD = "note: result.ok ? hostctl.restartNote() : undefined,";
+const UNINSTALL_NOTE_NEW = "note: result.ok ? ((process.env.DSH_GO_RUNTIME_ROOT || process.env.DSH_APP_SIWC_SOCKET_SECRET) ? '已卸载并还原。dsh-go 由 App 托管引擎，未执行自动重启；请到 dsh-go 插件页点「重启引擎」。' : hostctl.restartNote()) : undefined, // [dsh-purge-compat] dsh-go-uninstall-note";
+
 // dsh-purge 1.8.13 的 `npm view dsh-purge-community version` 会拿到 npm 上的占位包
 // `0.0.0-stage`，导致面板把本机版本误判成"比 registry 还新"，永远不会走 GitHub 兜底。
 // 以 GitHub Tag 为权威版本源，并在 npm 兜底路径过滤占位/非法版本。
@@ -338,12 +361,34 @@ function patchWebRestartGuard(text, warn) {
   return text;
 }
 
+function patchWebCleanupRestart(text, warn) {
+  if (text.includes("[dsh-purge-compat] dsh-go-cleanup-without-restart")) return text;
+  if (text.includes(CLEANUP_RESTART_OLD)) return text.replace(CLEANUP_RESTART_OLD, CLEANUP_RESTART_NEW);
+  warn("未找到 scheduleCleanupRestart 锚点，跳过 dsh-go 卸载清理保护");
+  return text;
+}
+
+function patchUninstallRoute(text, warn) {
+  let next = text;
+  if (!next.includes("[dsh-purge-compat] dsh-go-uninstall-fullapp")) {
+    if (next.includes(UNINSTALL_FULLAPP_OLD)) next = next.replace(UNINSTALL_FULLAPP_OLD, UNINSTALL_FULLAPP_NEW);
+    else warn("未找到卸载路由 fullApp 锚点，跳过 dsh-go 卸载提示");
+  }
+  if (!next.includes("[dsh-purge-compat] dsh-go-uninstall-note")) {
+    if (next.includes(UNINSTALL_NOTE_OLD)) next = next.replace(UNINSTALL_NOTE_OLD, UNINSTALL_NOTE_NEW);
+    else warn("未找到卸载路由 note 锚点，跳过 dsh-go 卸载提示");
+  }
+  return next;
+}
+
 /** 对已安装的 dsh-purge 源文件做幂等补丁；不匹配则保持原样。 */
 export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-purge-compat] " + msg)) {
   const uiFile = join(purgeDir, "lib", "redteam", "ui.js");
   const clientFile = join(purgeDir, "lib", "redteam", "client.js");
   const rootClientFile = join(purgeDir, "client.js");
   const guardFile = join(purgeDir, "lib", "web-restart-guard.mjs");
+  const webFile = join(purgeDir, "lib", "web.js");
+  const indexFile = join(purgeDir, "lib", "index.js");
   if (!existsSync(uiFile) || !existsSync(clientFile)) {
     warn("未找到 dsh-purge 的 ui.js/client.js：" + purgeDir);
     return false;
@@ -356,13 +401,21 @@ export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-p
   const rootClientNew = rootClientOld === null ? null : patchRootClient(rootClientOld, warn);
   const guardOld = existsSync(guardFile) ? readFileSync(guardFile, "utf8") : null;
   const guardNew = guardOld === null ? null : patchWebRestartGuard(guardOld, warn);
+  const webOld = existsSync(webFile) ? readFileSync(webFile, "utf8") : null;
+  const webNew = webOld === null ? null : patchWebCleanupRestart(webOld, warn);
+  const indexOld = existsSync(indexFile) ? readFileSync(indexFile, "utf8") : null;
+  const indexNew = indexOld === null ? null : patchUninstallRoute(indexOld, warn);
   if (uiNew !== uiOld) atomicWrite(uiFile, uiNew);
   if (clientNew !== clientOld) atomicWrite(clientFile, clientNew);
   if (rootClientOld === null) warn("未找到 dsh-purge 的根目录 client.js：" + purgeDir);
   else if (rootClientNew !== rootClientOld) atomicWrite(rootClientFile, rootClientNew);
   if (guardOld === null) warn("未找到 dsh-purge 的 lib/web-restart-guard.mjs：" + purgeDir);
   else if (guardNew !== guardOld) atomicWrite(guardFile, guardNew);
-  return uiNew !== uiOld || clientNew !== clientOld || rootClientNew !== rootClientOld || guardNew !== guardOld;
+  if (webOld === null) warn("未找到 dsh-purge 的 lib/web.js：" + purgeDir);
+  else if (webNew !== webOld) atomicWrite(webFile, webNew);
+  if (indexOld === null) warn("未找到 dsh-purge 的 lib/index.js：" + purgeDir);
+  else if (indexNew !== indexOld) atomicWrite(indexFile, indexNew);
+  return uiNew !== uiOld || clientNew !== clientOld || rootClientNew !== rootClientOld || guardNew !== guardOld || webNew !== webOld || indexNew !== indexOld;
 }
 
 /** 按 profile 路径或 $DSH_HOME/profiles 查找已安装的 dsh-purge-community。 */
