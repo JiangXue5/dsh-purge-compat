@@ -259,6 +259,15 @@ const UNINSTALL_FULLAPP_OLD = 'fullApp: hostctl.currentSurface() === "desktop",'
 const UNINSTALL_FULLAPP_NEW = 'fullApp: hostctl.currentSurface() === "desktop" || Boolean(process.env.DSH_GO_RUNTIME_ROOT || process.env.DSH_APP_SIWC_SOCKET_SECRET), // [dsh-purge-compat] dsh-go-uninstall-fullapp';
 const UNINSTALL_NOTE_OLD = "note: result.ok ? hostctl.restartNote() : undefined,";
 const UNINSTALL_NOTE_NEW = "note: result.ok ? ((process.env.DSH_GO_RUNTIME_ROOT || process.env.DSH_APP_SIWC_SOCKET_SECRET) ? '已卸载并还原。dsh-go 由 App 托管引擎，未执行自动重启；请到 dsh-go 插件页点「重启引擎」。' : hostctl.restartNote()) : undefined, // [dsh-purge-compat] dsh-go-uninstall-note";
+const UNINSTALL_NOTE_OLD_V2 = `...(result.ok ? {note:hostctl.restartNote()} : {error:result.errors.join("\\n")}),`;
+const UNINSTALL_NOTE_NEW_V2 = `...(result.ok ? {note: ((process.env.DSH_GO_RUNTIME_ROOT || process.env.DSH_APP_SIWC_SOCKET_SECRET) ? '已卸载并还原。dsh-go 由 App 托管引擎，未执行自动重启；请到 dsh-go 插件页点「重启引擎」。' : hostctl.restartNote())} : {error:result.errors.join("\\n")}), // [dsh-purge-compat] dsh-go-uninstall-note`;
+
+// dsh-go 的 root 桥等插件会在 profile 的 node_modules 内创建 Unix socket；
+// 更新前的依赖快照只应备份包文件，不能因为运行时 socket 阻断安装。
+const ROLLBACK_SPECIAL_OLD = `} else throw Error('依赖目录含不支持的特殊文件');`;
+const ROLLBACK_SPECIAL_NEW = `} else if (stat.isSocket()) {
+    // [dsh-purge-compat] skip-runtime-socket-in-dependency-backup
+  } else throw Error('依赖目录含不支持的特殊文件');`;
 
 // dsh-purge 1.8.13 的 `npm view dsh-purge-community version` 会拿到 npm 上的占位包
 // `0.0.0-stage`，导致面板把本机版本误判成"比 registry 还新"，永远不会走 GitHub 兜底。
@@ -376,9 +385,17 @@ function patchUninstallRoute(text, warn) {
   }
   if (!next.includes("[dsh-purge-compat] dsh-go-uninstall-note")) {
     if (next.includes(UNINSTALL_NOTE_OLD)) next = next.replace(UNINSTALL_NOTE_OLD, UNINSTALL_NOTE_NEW);
+    else if (next.includes(UNINSTALL_NOTE_OLD_V2)) next = next.replace(UNINSTALL_NOTE_OLD_V2, UNINSTALL_NOTE_NEW_V2);
     else warn("未找到卸载路由 note 锚点，跳过 dsh-go 卸载提示");
   }
   return next;
+}
+
+function patchRollbackBackup(text, warn) {
+  if (text.includes("[dsh-purge-compat] skip-runtime-socket-in-dependency-backup")) return text;
+  if (text.includes(ROLLBACK_SPECIAL_OLD)) return text.replace(ROLLBACK_SPECIAL_OLD, ROLLBACK_SPECIAL_NEW);
+  warn("未找到 rollback-transaction 依赖备份特殊文件锚点，跳过 socket 备份兼容");
+  return text;
 }
 
 /** 对已安装的 dsh-purge 源文件做幂等补丁；不匹配则保持原样。 */
@@ -389,6 +406,7 @@ export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-p
   const guardFile = join(purgeDir, "lib", "web-restart-guard.mjs");
   const webFile = join(purgeDir, "lib", "web.js");
   const indexFile = join(purgeDir, "lib", "index.js");
+  const rollbackFile = join(purgeDir, "lib", "rollback-transaction.js");
   if (!existsSync(uiFile) || !existsSync(clientFile)) {
     warn("未找到 dsh-purge 的 ui.js/client.js：" + purgeDir);
     return false;
@@ -405,6 +423,8 @@ export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-p
   const webNew = webOld === null ? null : patchWebCleanupRestart(webOld, warn);
   const indexOld = existsSync(indexFile) ? readFileSync(indexFile, "utf8") : null;
   const indexNew = indexOld === null ? null : patchUninstallRoute(indexOld, warn);
+  const rollbackOld = existsSync(rollbackFile) ? readFileSync(rollbackFile, "utf8") : null;
+  const rollbackNew = rollbackOld === null ? null : patchRollbackBackup(rollbackOld, warn);
   if (uiNew !== uiOld) atomicWrite(uiFile, uiNew);
   if (clientNew !== clientOld) atomicWrite(clientFile, clientNew);
   if (rootClientOld === null) warn("未找到 dsh-purge 的根目录 client.js：" + purgeDir);
@@ -415,7 +435,9 @@ export function patchPurgePackage(purgeDir, warn = (msg) => console.warn("[dsh-p
   else if (webNew !== webOld) atomicWrite(webFile, webNew);
   if (indexOld === null) warn("未找到 dsh-purge 的 lib/index.js：" + purgeDir);
   else if (indexNew !== indexOld) atomicWrite(indexFile, indexNew);
-  return uiNew !== uiOld || clientNew !== clientOld || rootClientNew !== rootClientOld || guardNew !== guardOld || webNew !== webOld || indexNew !== indexOld;
+  if (rollbackOld === null) warn("未找到 dsh-purge 的 lib/rollback-transaction.js：" + purgeDir);
+  else if (rollbackNew !== rollbackOld) atomicWrite(rollbackFile, rollbackNew);
+  return uiNew !== uiOld || clientNew !== clientOld || rootClientNew !== rootClientOld || guardNew !== guardOld || webNew !== webOld || indexNew !== indexOld || rollbackNew !== rollbackOld;
 }
 
 /** 按 profile 路径或 $DSH_HOME/profiles 查找已安装的 dsh-purge-community。 */
