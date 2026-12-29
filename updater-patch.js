@@ -219,8 +219,7 @@ const RESTART_OFFICIAL_EN_OLD = '"restart.official.body": "Patches are written. 
 const RESTART_OFFICIAL_EN_NEW = '"restart.official.body": "The update is written. dsh-go will not restart by itself; open the dsh-go plugin page and choose Restart engine before using the new version.",';
 
 // dsh-go 下所有 dsh-purge 的宿主重启请求都交给 App 的「重启引擎」，不要 spawn 独立进程。
-const WEB_RESTART_GUARD_OLD = `export function webRestartDeferral(ctx) {
-  const unavailable = {`;
+const WEB_RESTART_GUARD_OLD = `export function webRestartDeferral(ctx) {`;
 
 const WEB_RESTART_GUARD_NEW = `export function webRestartDeferral(ctx) {
   // [dsh-purge-compat] dsh-go-managed-restart-guard
@@ -234,12 +233,10 @@ const WEB_RESTART_GUARD_NEW = `export function webRestartDeferral(ctx) {
       note: 'dsh-go 由 App 托管引擎，未执行自动重启。请到 dsh-go 插件页点「重启引擎」使改动生效。',
       error: 'dsh-go 由 App 托管引擎，已取消自动重启。请到 dsh-go 插件页点「重启引擎」使改动生效。',
     };
-  }
-  const unavailable = {`;
+  }`;
 
 // dsh-go 下卸载不能 spawn 独立的 dsh web 进程；就地清理残留文件，让 App 重启引擎。
-const CLEANUP_RESTART_OLD = `export function scheduleCleanupRestart({ request, restartArgv: argv, cleanup = [] } = {}) {
-  const src = fileURLToPath(new URL("./uninstall-restart.js", import.meta.url));`;
+const CLEANUP_RESTART_OLD = `export function scheduleCleanupRestart({ request, restartArgv: argv, cleanup = [] } = {}) {`;
 
 const CLEANUP_RESTART_NEW = `export function scheduleCleanupRestart({ request, restartArgv: argv, cleanup = [] } = {}) {
   // [dsh-purge-compat] dsh-go-cleanup-without-restart
@@ -252,8 +249,7 @@ const CLEANUP_RESTART_NEW = `export function scheduleCleanupRestart({ request, r
       } catch {}
     }
     return { cleanupOnly: true, restarting: false };
-  }
-  const src = fileURLToPath(new URL("./uninstall-restart.js", import.meta.url));`;
+  }`;
 
 const UNINSTALL_FULLAPP_OLD = 'fullApp: hostctl.currentSurface() === "desktop",';
 const UNINSTALL_FULLAPP_NEW = 'fullApp: hostctl.currentSurface() === "desktop" || Boolean(process.env.DSH_GO_RUNTIME_ROOT || process.env.DSH_APP_SIWC_SOCKET_SECRET), // [dsh-purge-compat] dsh-go-uninstall-fullapp';
